@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wm-bench"
+version = "0.1.0"
+description = "Laptop benchmark for action-conditioned world models on real driving logs: drift vs horizon, counterfactual action sweeps, action-blind gap and trivial baselines, with bootstrap confidence intervals."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Rahil Parikh" }]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.22"]
+keywords = ["world model", "benchmark", "action-conditioned video prediction", "autonomous driving", "comma2k19", "evaluation", "bootstrap confidence interval", "controllability"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+wm-bench = "wm_bench.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/rkparikh77/wm-bench"
+Issues = "https://github.com/rkparikh77/wm-bench/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wm_bench"]
