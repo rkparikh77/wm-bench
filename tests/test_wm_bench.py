@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from wm_bench import (CopyLast, Episode, LinearExtrapolation, SyntheticOracle, apparent_turn, bootstrap_ci, ego_motion,
+from wm_bench import (BlurLast, CopyLast, Episode, LinearExtrapolation, SyntheticOracle, apparent_turn, bootstrap_ci, ego_motion,
                       load_comma2k19, psnr, rollout, run, synthetic_episodes, to_markdown, turn_calibration)
 from wm_bench.bench import PSNR_CAP
 from wm_bench.cli import main
@@ -172,3 +172,86 @@ def test_cli_writes_json_and_markdown(tmp_path, capsys):
     md = (tmp_path / "wm_bench.md").read_text()
     assert md == to_markdown(out["results"]) and "| CopyLast |" in md and "100.00 [100.00, 100.00]" in md
     assert md in capsys.readouterr().out
+
+
+DRIVE_SIZES = [3] * 9 + [4] + [6] * 4 + [9]                              # the 64 episodes / 15 drives of the leaderboard
+
+
+def clustered(rng, icc=0.6):
+    """Episodes that share a drive share a drive effect: true mean 0, variance 1, within-drive correlation icc."""
+    g = np.repeat(np.arange(len(DRIVE_SIZES)), DRIVE_SIZES)
+    return np.sqrt(icc) * rng.normal(size=len(DRIVE_SIZES))[g] + np.sqrt(1 - icc) * rng.normal(size=len(g)), g
+
+
+def test_drive_bootstrap_is_wider_and_covers_on_clustered_data():
+    rng = np.random.default_rng(0)
+    hit, width = np.zeros(2), np.zeros(2)
+    for _ in range(400):
+        x, g = clustered(rng)
+        for j, c in enumerate((bootstrap_ci(x, 300), bootstrap_ci(x, 300, groups=g))):
+            hit[j] += c["lo"] <= 0 <= c["hi"]
+            width[j] += c["hi"] - c["lo"]
+    naive, drive = hit / 400
+    assert naive < 0.78                                                  # resampling episodes: far below the nominal 0.95
+    assert 0.87 < drive < 0.97                                           # resampling drives: about 0.91 with 15 drives
+    assert 1.5 < width[1] / width[0] < 2.0                               # design effect sqrt(1 + (m - 1) icc) is about 1.8 here
+
+
+def test_bootstrap_groups_edge_cases():
+    x = np.random.default_rng(2).normal(size=(12, 3))
+    assert bootstrap_ci(x, groups=np.arange(12)) == bootstrap_ci(x)      # one episode per group = the episode bootstrap
+    assert bootstrap_ci(x, groups=[""] * 12) == bootstrap_ci(x)          # no usable group id: fall back to episodes
+    c = bootstrap_ci([1.0, 1.0, 5.0, 5.0], groups=["a", "a", "b", "b"])  # two drives: every resample mean is 1, 3 or 5
+    assert c["mean"] == 3 and c["lo"] == 1 and c["hi"] == 5
+    c = bootstrap_ci([0.0, 6.0, 6.0], n_boot=4000, groups=["a", "b", "b"])   # unequal drives: resample (a, b) pools to 4, not 3
+    assert c["mean"] == 4 and (c["lo"], c["hi"]) == (0, 6)
+
+
+def test_run_resamples_drives_and_takes_shuffled_actions_from_another_drive():
+    eps = synthetic_episodes(n=12, horizon=6, seed=1)
+    for i, e in enumerate(eps):
+        e.group = f"drive_{i // 3}"                                      # 4 drives of 3 episodes
+    r = run(SyntheticOracle(), eps, n_boot=100)
+    assert r["bootstrap_unit"] == "drive" and r["n_groups"] == 4
+    pe = r["per_episode"]
+    assert pe["group"] == [e.group for e in eps]
+    assert all(pe["group"][i] != pe["group"][j] for i, j in enumerate(pe["shuffled_partner"]))
+    gap = np.array(pe["psnr"]["model"]) - pe["psnr"]["shuffled"]
+    assert r["action_gap"]["shuffled"] == bootstrap_ci(gap, 100, groups=pe["group"])
+    assert r["action_gap"]["shuffled"] != bootstrap_ci(gap, 100)
+    for e in eps:
+        e.group = ""                                                     # no drive id: episode bootstrap, any other episode
+    r = run(SyntheticOracle(), eps, n_boot=100)
+    assert r["bootstrap_unit"] == "episode" and all(i != j for i, j in enumerate(r["per_episode"]["shuffled_partner"]))
+
+
+def test_blur_last():
+    flat = np.full((4, 9, 9, 3), 77, np.uint8)
+    assert np.array_equal(BlurLast().predict_next(flat, None), flat[0])  # a flat image stays flat, edges included
+    dot = np.zeros((2, 21, 21, 3), np.uint8); dot[-1, 10, 10] = 255
+    out = BlurLast(sigma=2).predict_next(dot, None).astype(int)
+    assert out[10, 10, 0] == round(255 / (2 * np.pi * 4)) and out[10, 12, 0] == out[12, 10, 0] == out[10, 8, 0] < out[10, 10, 0]
+    assert np.array_equal(BlurLast(sigma=0).predict_next(dot, None), dot[-1])
+    r = run(CopyLast(), EPS, n_boot=50)
+    assert set(r["baselines"]) == set(r["skill"]) == {"copy_last", "blur_last", "linear_extrapolation"}
+    blur = np.mean([psnr(np.repeat(BlurLast().predict_next(e.context, None)[None], 10, 0), e.future) for e in EPS], 0)
+    assert r["baselines"]["blur_last"]["psnr"]["mean"] == pytest.approx(blur)    # blurred once and held, not re-blurred each step
+    assert r["skill"]["blur_last"]["mean"] == pytest.approx(np.array(r["fidelity"]["psnr"]["mean"]) - blur)
+
+
+def test_ordering_accuracy_of_a_model_that_turns_a_random_way():
+    class RandomWay:                                                     # turns by the commanded amount, left or right at random
+        rng = np.random.default_rng(0)
+
+        def predict_chunk(self, context_frames, actions):
+            px = self.rng.choice([-1, 1]) * np.cumsum(np.round(np.abs(actions[:, 2]) * 100).astype(int))
+            return np.stack([np.roll(context_frames[-1], -p, axis=1) for p in px])
+    s = run(RandomWay(), synthetic_episodes(n=200, horizon=4, seed=3), n_boot=50)["sweep"]
+    assert s["ordering_accuracy"]["mean"][-1] == pytest.approx(0.45, abs=0.04)   # 0.5 for most pairs, 0.25 for mirror pairs (ties)
+    assert s["strictly_monotonic"]["mean"][-1] == pytest.approx(1 / 16, abs=0.04)
+    assert min(s["sensitivity"]["mean"]) > 0                             # it does react to the action, so sensitivity alone is not enough
+
+
+def test_markdown_has_no_uncalibrated_turn_column():
+    md = to_markdown({"m": run(SyntheticOracle(), EPS, n_boot=20)})
+    assert "px/rad" not in md and "ordering accuracy" in md and "vs blur-last" in md and "resampling drives" in md

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .models import CopyLast, LinearExtrapolation
+from .models import BlurLast, CopyLast, LinearExtrapolation
 
 PSNR_CAP = 100.0                    # dB given to identical frames, so paired differences stay finite
 
@@ -29,11 +29,20 @@ def apparent_turn(frame, ref, max_shift=None):
     return shifts[int(np.argmin([((pa[m:-m] - np.roll(pb, s)[m:-m]) ** 2).mean() for s in shifts]))]
 
 
-def bootstrap_ci(x, n_boot=1000, seed=0, level=0.95):
-    """Mean over episodes (axis 0) with a percentile-bootstrap confidence interval, per remaining column."""
+def bootstrap_ci(x, n_boot=1000, seed=0, level=0.95, groups=None):
+    """Mean over episodes (axis 0) with a percentile-bootstrap confidence interval, per remaining column.
+    groups: one id per episode (the drive). Episodes of one drive are correlated, so whole drives are resampled
+    and each resample is pooled (sum over its episodes / number of its episodes). With no ids, or fewer than two
+    distinct ones, episodes are resampled. With few drives the interval is still somewhat narrow: about 91%
+    coverage for a nominal 95% at 15 drives (see the README)."""
     x = np.asarray(x, np.float64)
-    idx = np.random.default_rng(seed).integers(0, len(x), (n_boot, len(x)))
-    means = x[idx].mean(1)
+    g = np.arange(len(x)) if groups is None else np.unique(np.asarray(groups), return_inverse=True)[1]
+    if g.max() < 1:
+        g = np.arange(len(x))
+    sums = np.zeros((g.max() + 1, *x.shape[1:]))
+    np.add.at(sums, g, x)
+    idx = np.random.default_rng(seed).integers(0, len(sums), (n_boot, len(sums)))
+    means = sums[idx].sum(1) / np.bincount(g)[idx].sum(1).reshape(-1, *[1] * (x.ndim - 1))
     lo, hi = np.quantile(means, [(1 - level) / 2, (1 + level) / 2], axis=0)
     return {"mean": x.mean(0).tolist(), "lo": lo.tolist(), "hi": hi.tolist()}
 
@@ -68,16 +77,21 @@ def turn_calibration(episodes, steps=10):
 
 def run(model, episodes, sweep_yaws=(-0.02, -0.01, 0.0, 0.01, 0.02), sweep_steps=10, n_boot=1000, seed=0):
     """Benchmark `model` on `episodes`; returns a JSON-serialisable dict. Each entry holds per-horizon lists
-    `mean`, `lo`, `hi` (95% bootstrap interval over episodes).
+    `mean`, `lo`, `hi` (95% bootstrap interval; drives are resampled when episodes carry a `group`, see
+    `bootstrap_unit`). `seed` fixes the bootstrap and the choice of shuffled actions, not the model's sampling.
 
     fidelity.psnr            PSNR of the rollout with the real actions against the real future frames.
     skill.<baseline>         PSNR of the model minus PSNR of the baseline, paired per episode.
-    action_gap.shuffled      PSNR with the real actions minus PSNR with another episode's actions.
+    action_gap.shuffled      PSNR with the real actions minus PSNR with another episode's whole action sequence
+                             (from another drive when drive ids allow it; see per_episode.shuffled_partner).
     action_gap.zeroed        PSNR with the real actions minus PSNR with all-zero actions ("standing still").
+    per_episode              group, shuffled_partner and the PSNR arrays [episode][step] behind the numbers above.
     sweep                    same context, constant yaw per step swept over sweep_yaws (forward speed as logged,
                              sideways motion from constant curvature). apparent_turn of each rollout against the
                              yaw = 0 rollout: turn_px[yaw], turn_px_per_rad (least-squares slope per radian of
-                             cumulative commanded yaw), ordering_accuracy (share of yaw pairs whose apparent turns
+                             cumulative commanded yaw; in units of the apparent_turn estimator, which is exact
+                             for a pure sideways shift but not calibrated on real images, so it is kept here
+                             and left out of the Markdown table), ordering_accuracy (share of yaw pairs whose apparent turns
                              are strictly in the commanded order), strictly_monotonic (share of episodes with
                              every pair in order) and sensitivity (mean absolute pixel difference, 0-255,
                              between the two extreme yaws; 0 = the action is ignored).
@@ -89,39 +103,47 @@ def run(model, episodes, sweep_yaws=(-0.02, -0.01, 0.0, 0.01, 0.02), sweep_steps
     if 0.0 not in yaws or len(yaws) < 3:
         raise ValueError("sweep_yaws must contain 0 and at least two other values")
     S = min(sweep_steps, K)
-    order = np.random.default_rng(seed).permutation(n)
+    groups = [e.group for e in episodes]
+    rng = np.random.default_rng(seed)
+    gid = np.unique(groups, return_inverse=True)[1]
+    by_drive = 2 <= gid.max() + 1 and 2 * np.bincount(gid).max() <= n   # can every episode get a partner from another drive?
+    if not by_drive:
+        gid = np.arange(n)
+    order = np.lexsort((rng.random(n), rng.permutation(gid.max() + 1)[gid]))    # random order, each drive's episodes adjacent
     partner = np.empty(n, int)
-    partner[order] = np.roll(order, 1)                                  # a derangement: nobody keeps their own actions
-    copy, lin = CopyLast(), LinearExtrapolation()
-    P = {k: np.zeros((n, K)) for k in ("model", "shuffled", "zeroed", "copy_last", "linear_extrapolation")}
+    partner[order] = np.roll(order, np.bincount(gid).max())             # shift by the largest drive: never your own drive
+    base = {"copy_last": CopyLast(), "blur_last": BlurLast(), "linear_extrapolation": LinearExtrapolation()}
+    P = {k: np.zeros((n, K)) for k in ("model", "shuffled", "zeroed", *base)}
     turn, sens = np.zeros((n, len(yaws), S)), np.zeros((n, S))
     for i, e in enumerate(episodes):
         P["model"][i] = psnr(rollout(model, e.context, e.actions), e.future)
         P["shuffled"][i] = psnr(rollout(model, e.context, episodes[partner[i]].actions), e.future)
         P["zeroed"][i] = psnr(rollout(model, e.context, np.zeros_like(e.actions)), e.future)
-        P["copy_last"][i] = psnr(rollout(copy, e.context, e.actions), e.future)
-        P["linear_extrapolation"][i] = psnr(rollout(lin, e.context, e.actions), e.future)
+        for name, b in base.items():
+            P[name][i] = psnr(rollout(b, e.context, e.actions), e.future)
         fwd = e.actions[0, 0]
         frames = [rollout(model, e.context, np.tile([fwd, y * fwd / 2, y], (S, 1))) for y in yaws]
         ref = frames[int(np.argmin(np.abs(yaws)))]
         turn[i] = [[apparent_turn(f[k], ref[k]) for k in range(S)] for f in frames]
         sens[i] = np.abs(frames[-1].astype(np.int16) - frames[0]).mean((1, 2, 3))
-    ci = lambda x: bootstrap_ci(x, n_boot, seed)
+    ci = lambda x: bootstrap_ci(x, n_boot, seed, groups=groups)
     dy = yaws - yaws.mean()
     slope = np.einsum("y,nyk->nk", dy, turn - turn.mean(1, keepdims=True)) / (dy ** 2).sum() / np.arange(1, S + 1)
     a, b = np.triu_indices(len(yaws), 1)
     ordered = turn[:, b] > turn[:, a]                                   # [n, pairs, S]; a tie counts as out of order
     return {
         "n_episodes": n, "n_groups": len({e.group for e in episodes}), "horizon": K, "seed": seed, "n_boot": n_boot,
-        "ci_level": 0.95,
+        "ci_level": 0.95, "bootstrap_unit": "drive" if len(set(groups)) > 1 else "episode",
         "fidelity": {"psnr": ci(P["model"])},
-        "baselines": {b_: {"psnr": ci(P[b_])} for b_ in ("copy_last", "linear_extrapolation")},
-        "skill": {b_: ci(P["model"] - P[b_]) for b_ in ("copy_last", "linear_extrapolation")},
+        "baselines": {b_: {"psnr": ci(P[b_])} for b_ in base},
+        "skill": {b_: ci(P["model"] - P[b_]) for b_ in base},
         "action_gap": {g: ci(P["model"] - P[g]) for g in ("shuffled", "zeroed")},
         "sweep": {"yaws": yaws.tolist(), "steps": S,
                   "turn_px": {f"{y:g}": ci(turn[:, j]) for j, y in enumerate(yaws)},
                   "turn_px_per_rad": ci(slope), "ordering_accuracy": ci(ordered.mean(1)),
                   "strictly_monotonic": ci(ordered.all(1)), "sensitivity": ci(sens)},
+        "per_episode": {"group": groups, "shuffled_partner": partner.tolist(), "shuffled_from_another_drive": bool(by_drive),
+                        "psnr": {k: v.tolist() for k, v in P.items()}},
     }
 
 
@@ -131,17 +153,18 @@ def to_markdown(results, horizons=None):
     K, S = first["horizon"], first["sweep"]["steps"]
     hs = [h for h in (horizons or sorted({1, min(5, K), K}))]
     cell = lambda c, h, f=".2f": f"{c['mean'][h - 1]:{f}} [{c['lo'][h - 1]:{f}}, {c['hi'][h - 1]:{f}}]"
-    L = [f"Mean [95% bootstrap interval] over {first['n_episodes']} episodes from {first['n_groups']} drives. "
-         f"Horizon in model steps.", "",
-         "| model | " + " | ".join(f"PSNR dB @{h}" for h in hs) + " | " + " | ".join(f"vs copy-last dB @{h}" for h in hs) + " |",
-         "|---|" + "---|" * (2 * len(hs))]
+    L = [f"Mean [95% bootstrap interval, resampling {first['bootstrap_unit']}s] over {first['n_episodes']} episodes "
+         f"from {first['n_groups']} drives. Horizon in model steps.", "",
+         "| model | " + " | ".join(f"PSNR dB @{h}" for h in hs) + " | " + " | ".join(f"vs copy-last dB @{h}" for h in hs)
+         + " | " + " | ".join(f"vs blur-last dB @{h}" for h in hs) + " |",
+         "|---|" + "---|" * (3 * len(hs))]
     for name, r in results.items():
         L.append(f"| {name} | " + " | ".join(cell(r["fidelity"]["psnr"], h) for h in hs) + " | "
-                 + " | ".join(cell(r["skill"]["copy_last"], h, "+.2f") for h in hs) + " |")
+                 + " | ".join(cell(r["skill"][b], h, "+.2f") for b in ("copy_last", "blur_last") for h in hs) + " |")
     L += ["", f"| model | action gap, shuffled dB @{K} | action gap, zeroed dB @{K} | sweep sensitivity @{S} | "
-              f"turn px/rad @{S} | ordering accuracy @{S} | strictly monotonic @{S} |", "|---|---|---|---|---|---|---|"]
+              f"ordering accuracy @{S} | strictly monotonic @{S} |", "|---|---|---|---|---|---|"]
     for name, r in results.items():
         g, s = r["action_gap"], r["sweep"]
         L.append(f"| {name} | {cell(g['shuffled'], K, '+.2f')} | {cell(g['zeroed'], K, '+.2f')} | {cell(s['sensitivity'], S)} | "
-                 f"{cell(s['turn_px_per_rad'], S, '.1f')} | {cell(s['ordering_accuracy'], S)} | {cell(s['strictly_monotonic'], S)} |")
+                 f"{cell(s['ordering_accuracy'], S)} | {cell(s['strictly_monotonic'], S)} |")
     return "\n".join(L) + "\n"
