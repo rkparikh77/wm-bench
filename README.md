@@ -15,7 +15,7 @@ class MyModel:
 
 ## First leaderboard: comma2k19, held-out drives
 
-64 episodes from the 15 held-out drives of a 200-segment comma2k19 subset (160x120 frames, 0.2 s per step, 4 context frames, 25 steps = 5 s). The model is the flow-matching world model from [mini-autopilot](https://github.com/rkparikh77/mini-autopilot), wrapped by [`examples/mini_autopilot_adapter.py`](https://github.com/rkparikh77/wm-bench/blob/main/examples/mini_autopilot_adapter.py). The run took 4.4 minutes on an Apple M-series laptop GPU (MPS). Output copied from [`results/mini_autopilot.md`](https://github.com/rkparikh77/wm-bench/blob/main/results/mini_autopilot.md); mean [95% bootstrap interval].
+64 episodes from the 15 held-out drives of a comma2k19 subset (160x120 frames, 0.2 s per step, 4 context frames, 25 steps = 5 s). The model is the flow-matching world model from [mini-autopilot](https://github.com/rkparikh77/mini-autopilot), wrapped by [`examples/mini_autopilot_adapter.py`](https://github.com/rkparikh77/wm-bench/blob/main/examples/mini_autopilot_adapter.py). The run took 4.4 minutes on an Apple M-series laptop GPU (MPS). Output copied from [`results/mini_autopilot.md`](https://github.com/rkparikh77/wm-bench/blob/main/results/mini_autopilot.md); mean [95% bootstrap interval].
 
 **Fidelity and drift** (PSNR against the real future frames, at 0.2 s, 1 s and 5 s)
 

@@ -56,10 +56,9 @@ def rollout(model, context, actions):
 
 
 def turn_calibration(episodes, steps=10):
-    """Rough check of the yaw sign convention on REAL frames: apparent turn of future[k] against the last
-    context frame, regressed on the logged cumulative yaw. Positive slope and correlation = a logged right turn
-    looks like a right turn. Expect a weak correlation on real video (the whole scene changes between frames,
-    not only its sideways position); a clearly negative one means the yaw sign of the data is flipped."""
+    """Apparent turn of real future[k] against the last context frame, regressed on the logged cumulative yaw
+    (slope in pixels per radian, and correlation). Reported for transparency only: on real video the whole
+    scene changes between frames, so this is too noisy to validate the yaw sign or to calibrate the sweep."""
     steps = min(steps, len(episodes[0].future))
     yaw = np.concatenate([np.cumsum(e.actions[:steps, 2]) for e in episodes])
     turn = np.array([apparent_turn(e.future[k], e.context[-1]) for e in episodes for k in range(steps)], float)
